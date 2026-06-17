@@ -22,7 +22,8 @@ local DEFAULT_SETTINGS = {
     flySpeed = 20,
     flyKey = "F",
     espTransparency = 0.3,
-    FOV_RADIUS = 150
+    FOV_RADIUS = 150,
+    teamCheckEnabled = true  -- новая настройка
 }
 
 --// Проверка поддержки файловой системы
@@ -41,6 +42,7 @@ local FLYING = DEFAULT_SETTINGS.FLYING
 local QEfly = DEFAULT_SETTINGS.QEfly
 local flySpeed = DEFAULT_SETTINGS.flySpeed
 local flyKey = DEFAULT_SETTINGS.flyKey
+local teamCheckEnabled = DEFAULT_SETTINGS.teamCheckEnabled  -- новая переменная
 
 --// Загружаем сохранённые настройки, если есть
 local function loadSettings()
@@ -65,6 +67,7 @@ local function loadSettings()
             if decoded.flyKey then flyKey = decoded.flyKey end
             if decoded.espTransparency then espTransparency = decoded.espTransparency end
             if decoded.FOV_RADIUS then FOV_RADIUS = decoded.FOV_RADIUS end
+            if decoded.teamCheckEnabled ~= nil then teamCheckEnabled = decoded.teamCheckEnabled end
         end
     end
 end
@@ -81,7 +84,8 @@ local function saveSettings()
         flySpeed = flySpeed,
         flyKey = flyKey,
         espTransparency = espTransparency,
-        FOV_RADIUS = FOV_RADIUS
+        FOV_RADIUS = FOV_RADIUS,
+        teamCheckEnabled = teamCheckEnabled
     }
     local json = HttpService:JSONEncode(data)
     pcall(function()
@@ -115,11 +119,14 @@ local flyKeyUp = nil
 local bindingFlyKey = false
 local flyInitiated = false
 
---// Глобальные переменные для кнопок (будут заполнены в createGUI)
-local btnAim, btnESP, btnLock, btnFly
+--// Глобальные переменные для кнопок
+local btnAim, btnESP, btnLock, btnFly, btnTeamCheck
 
---// Helper: Team Check
+--// Helper: Team Check (исправлено: убрана лишняя скобка и добавлен end)
 local function isEnemy(player)
+    if not teamCheckEnabled then
+        return true  -- если Team Check выключен, все считаются врагами
+    end
     if localPlayer.Team == nil or player.Team == nil then return true end
     return player.Team ~= localPlayer.Team
 end
@@ -203,9 +210,9 @@ local function updateIgnoreList()
     IGNORE_LIST = {localPlayer.Character, camera}
 end
 localPlayer.CharacterAdded:Connect(updateIgnoreList)
-updateIgnoreList() -- сразу обновим
+updateIgnoreList()
 
---// ---------- Fly Functions (из Infinite Yield) ----------
+--// ---------- Fly Functions ----------
 local function getRoot(char)
     if char and char:FindFirstChildOfClass("Humanoid") then
         return char:FindFirstChildOfClass("Humanoid").RootPart
@@ -382,6 +389,18 @@ function updateLockButton()
     end
 end
 
+function updateTeamCheckButton()
+    if btnTeamCheck then
+        if teamCheckEnabled then
+            btnTeamCheck.BackgroundColor3 = Color3.fromRGB(46, 204, 113)
+            btnTeamCheck.Text = "Team Check: ON"
+        else
+            btnTeamCheck.BackgroundColor3 = Color3.fromRGB(231, 76, 60)
+            btnTeamCheck.Text = "Team Check: OFF"
+        end
+    end
+end
+
 --// Горячая клавиша Fly
 UserInputService.InputBegan:Connect(function(input, gameProcessed)
     if gameProcessed then return end
@@ -403,7 +422,7 @@ localPlayer.CharacterAdded:Connect(function()
     if btnFly then updateFlyButton() end
 end)
 
---// ---------- ESP Functions (из Infinite Yield) ----------
+--// ---------- ESP Functions ----------
 local function round(num, numDecimalPlaces)
     local mult = 10^(numDecimalPlaces or 0)
     return math.floor(num * mult + 0.5) / mult
@@ -530,20 +549,16 @@ end
 
 --// ---------- Применение загруженных настроек ----------
 local function applyAllSettings()
-    -- Обновляем FOV
     fovCircle.Radius = FOV_RADIUS
 
-    -- Применяем ESP
     if ESPenabled then
         enableESP()
     else
         noESP()
     end
 
-    -- Применяем Lock-On (просто обновляем кнопку)
     if btnLock then updateLockButton() end
 
-    -- Применяем Fly
     if FLYING then
         if localPlayer.Character and getRoot(localPlayer.Character) then
             sFLY()
@@ -558,11 +573,11 @@ local function applyAllSettings()
         NOFLY()
     end
 
-    -- Обновляем кнопки (уже обновлены в enableESP/NOFLY, но на всякий случай)
     if btnAim then updateAimButton() end
     if btnESP then updateESPButton() end
     if btnLock then updateLockButton() end
     if btnFly then updateFlyButton() end
+    if btnTeamCheck then updateTeamCheckButton() end
 end
 
 --// ---------- GUI Menu ----------
@@ -583,9 +598,7 @@ local function createGUI()
     btnAim.MouseButton1Click:Connect(function()
         aimlockEnabled = not aimlockEnabled
         updateAimButton()
-        if not aimlockEnabled then
-            lockedTarget = nil
-        end
+        if not aimlockEnabled then lockedTarget = nil end
         saveSettings()
     end)
 
@@ -732,9 +745,7 @@ local function createGUI()
 
     btnLock.MouseButton1Click:Connect(function()
         lockOnEnabled = not lockOnEnabled
-        if not lockOnEnabled then
-            lockedTarget = nil
-        end
+        if not lockOnEnabled then lockedTarget = nil end
         updateLockButton()
         saveSettings()
     end)
@@ -752,7 +763,7 @@ local function createGUI()
         toggleFly()
     end)
 
-    -- Кнопка настроек Fly (шестерёнка)
+    -- Кнопка настроек Fly
     local btnFlySettings = Instance.new("TextButton")
     btnFlySettings.Name = "FlySettings"
     btnFlySettings.Size = UDim2.new(0, 30, 0, 40)
@@ -784,7 +795,6 @@ local function createGUI()
         title.TextSize = 18
         title.Parent = window
 
-        -- Скорость
         local speedLabel = Instance.new("TextLabel")
         speedLabel.Size = UDim2.new(0, 80, 0, 30)
         speedLabel.Position = UDim2.new(0, 10, 0, 40)
@@ -814,7 +824,6 @@ local function createGUI()
             end
         end)
 
-        -- QE Mode toggle
         local qeLabel = Instance.new("TextLabel")
         qeLabel.Size = UDim2.new(0, 80, 0, 30)
         qeLabel.Position = UDim2.new(0, 10, 0, 80)
@@ -841,7 +850,6 @@ local function createGUI()
             saveSettings()
         end)
 
-        -- Горячая клавиша
         local keyLabel = Instance.new("TextLabel")
         keyLabel.Size = UDim2.new(0, 80, 0, 30)
         keyLabel.Position = UDim2.new(0, 10, 0, 120)
@@ -940,11 +948,27 @@ local function createGUI()
 
     btnFlySettings.MouseButton1Click:Connect(openFlySettings)
 
+    -- Кнопка Team Check (новая)
+    btnTeamCheck = Instance.new("TextButton")
+    btnTeamCheck.Name = "TeamCheckButton"
+    btnTeamCheck.Size = UDim2.new(0, 140, 0, 40)
+    btnTeamCheck.Position = UDim2.new(0, 10, 0, 210) -- под Fly
+    btnTeamCheck.TextColor3 = Color3.new(1, 1, 1)
+    btnTeamCheck.TextScaled = true
+    btnTeamCheck.Parent = screenGui
+
+    btnTeamCheck.MouseButton1Click:Connect(function()
+        teamCheckEnabled = not teamCheckEnabled
+        updateTeamCheckButton()
+        saveSettings()
+    end)
+
     -- Инициализация состояния кнопок
     updateAimButton()
     updateESPButton()
     updateLockButton()
     updateFlyButton()
+    updateTeamCheckButton()
 end
 
 --// Создаём GUI
