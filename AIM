@@ -1,0 +1,985 @@
+--// Services
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local Workspace = game:GetService("Workspace")
+local CoreGui = game:GetService("CoreGui")
+local TweenService = game:GetService("TweenService")
+local HttpService = game:GetService("HttpService")
+
+--// Local Player and Camera
+local localPlayer = Players.LocalPlayer
+local camera = Workspace.CurrentCamera
+
+--// Настройки по умолчанию
+local DEFAULT_SETTINGS = {
+    aimlockEnabled = true,
+    aimlockKey = "MouseButton2",
+    ESPenabled = false,
+    lockOnEnabled = false,
+    FLYING = false,
+    QEfly = true,
+    flySpeed = 20,
+    flyKey = "F",
+    espTransparency = 0.3,
+    FOV_RADIUS = 150
+}
+
+--// Проверка поддержки файловой системы
+local hasFileSystem = pcall(function()
+    return writefile ~= nil and readfile ~= nil and isfile ~= nil
+end) and writefile ~= nil and readfile ~= nil and isfile ~= nil
+
+--// Переменные (будут перезаписаны после загрузки)
+local FOV_RADIUS = DEFAULT_SETTINGS.FOV_RADIUS
+local aimlockEnabled = DEFAULT_SETTINGS.aimlockEnabled
+local aimlockKey = DEFAULT_SETTINGS.aimlockKey
+local ESPenabled = DEFAULT_SETTINGS.ESPenabled
+local espTransparency = DEFAULT_SETTINGS.espTransparency
+local lockOnEnabled = DEFAULT_SETTINGS.lockOnEnabled
+local FLYING = DEFAULT_SETTINGS.FLYING
+local QEfly = DEFAULT_SETTINGS.QEfly
+local flySpeed = DEFAULT_SETTINGS.flySpeed
+local flyKey = DEFAULT_SETTINGS.flyKey
+
+--// Загружаем сохранённые настройки, если есть
+local function loadSettings()
+    if not hasFileSystem then return end
+    local fileName = "AimlockSettings.json"
+    local success, data = pcall(function()
+        if isfile(fileName) then
+            return readfile(fileName)
+        end
+        return nil
+    end)
+    if success and data and data ~= "" then
+        local decoded = HttpService:JSONDecode(data)
+        if decoded then
+            if decoded.aimlockEnabled ~= nil then aimlockEnabled = decoded.aimlockEnabled end
+            if decoded.aimlockKey then aimlockKey = decoded.aimlockKey end
+            if decoded.ESPenabled ~= nil then ESPenabled = decoded.ESPenabled end
+            if decoded.lockOnEnabled ~= nil then lockOnEnabled = decoded.lockOnEnabled end
+            if decoded.FLYING ~= nil then FLYING = decoded.FLYING end
+            if decoded.QEfly ~= nil then QEfly = decoded.QEfly end
+            if decoded.flySpeed then flySpeed = decoded.flySpeed end
+            if decoded.flyKey then flyKey = decoded.flyKey end
+            if decoded.espTransparency then espTransparency = decoded.espTransparency end
+            if decoded.FOV_RADIUS then FOV_RADIUS = decoded.FOV_RADIUS end
+        end
+    end
+end
+
+local function saveSettings()
+    if not hasFileSystem then return end
+    local data = {
+        aimlockEnabled = aimlockEnabled,
+        aimlockKey = aimlockKey,
+        ESPenabled = ESPenabled,
+        lockOnEnabled = lockOnEnabled,
+        FLYING = FLYING,
+        QEfly = QEfly,
+        flySpeed = flySpeed,
+        flyKey = flyKey,
+        espTransparency = espTransparency,
+        FOV_RADIUS = FOV_RADIUS
+    }
+    local json = HttpService:JSONEncode(data)
+    pcall(function()
+        writefile("AimlockSettings.json", json)
+    end)
+end
+
+--// Загружаем настройки
+loadSettings()
+
+--// FOV Circle
+local fovCircle = Drawing.new("Circle")
+fovCircle.Position = Vector2.new(camera.ViewportSize.X / 2, camera.ViewportSize.Y / 2)
+fovCircle.Radius = FOV_RADIUS
+fovCircle.Color = Color3.fromRGB(255, 0, 0)
+fovCircle.Thickness = 2
+fovCircle.Transparency = 0.5
+fovCircle.Visible = true
+
+--// Aimlock State
+local aimlockHeld = false
+local IGNORE_LIST = {localPlayer.Character, camera} -- будет обновляться при перерождении
+
+--// ESP State (загружено)
+--// Lock-On State (загружено)
+--// Fly State (загружено)
+
+local lockedTarget = nil
+local flyKeyDown = nil
+local flyKeyUp = nil
+local bindingFlyKey = false
+local flyInitiated = false
+
+--// Глобальные переменные для кнопок (будут заполнены в createGUI)
+local btnAim, btnESP, btnLock, btnFly
+
+--// Helper: Team Check
+local function isEnemy(player)
+    if localPlayer.Team == nil or player.Team == nil then return true end
+    return player.Team ~= localPlayer.Team
+end
+
+--// Helper: Wall Check
+local function hasLineOfSight(targetPart)
+    local origin = camera.CFrame.Position
+    local direction = (targetPart.Position - origin).Unit * (targetPart.Position - origin).Magnitude
+    local raycastParams = RaycastParams.new()
+    raycastParams.FilterDescendantsInstances = IGNORE_LIST
+    raycastParams.FilterType = Enum.RaycastFilterType.Blacklist
+    local result = Workspace:Raycast(origin, direction, raycastParams)
+    return not result or result.Instance:IsDescendantOf(targetPart.Parent)
+end
+
+--// Helper: Get Closest Valid Player in FOV
+local function getClosestPlayer()
+    local closestPlayer = nil
+    local shortestDistance = FOV_RADIUS
+    for _, player in pairs(Players:GetPlayers()) do
+        if player ~= localPlayer and player.Character and player.Character:FindFirstChild("Head") and isEnemy(player) then
+            local head = player.Character.Head
+            local screenPos, onScreen = camera:WorldToViewportPoint(head.Position)
+            if onScreen then
+                local distance = (Vector2.new(screenPos.X, screenPos.Y) - fovCircle.Position).Magnitude
+                if distance < shortestDistance and hasLineOfSight(head) then
+                    shortestDistance = distance
+                    closestPlayer = player
+                end
+            end
+        end
+    end
+    return closestPlayer
+end
+
+--// Проверка валидности цели (для Lock-On)
+local function isTargetValid(target)
+    if not target then return false end
+    if not target.Character then return false end
+    local head = target.Character:FindFirstChild("Head")
+    if not head then return false end
+    local humanoid = target.Character:FindFirstChildOfClass("Humanoid")
+    if not humanoid or humanoid.Health <= 0 then return false end
+    if not isEnemy(target) then return false end
+    local screenPos, onScreen = camera:WorldToViewportPoint(head.Position)
+    if not onScreen then return false end
+    local distance = (Vector2.new(screenPos.X, screenPos.Y) - fovCircle.Position).Magnitude
+    if distance > FOV_RADIUS then return false end
+    if not hasLineOfSight(head) then return false end
+    return true
+end
+
+--// Helper: Проверка совпадения клавиши
+local function isKeyMatching(input, keyString)
+    if keyString:sub(1,5) == "Mouse" then
+        local mouseType = Enum.UserInputType[keyString]
+        return input.UserInputType == mouseType
+    else
+        local keyCode = Enum.KeyCode[keyString]
+        return input.KeyCode == keyCode
+    end
+end
+
+--// Input Handling (Aimlock)
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+    if isKeyMatching(input, aimlockKey) then
+        aimlockHeld = true
+        if lockOnEnabled then lockedTarget = nil end
+    end
+end)
+
+UserInputService.InputEnded:Connect(function(input, gameProcessed)
+    if isKeyMatching(input, aimlockKey) then
+        aimlockHeld = false
+        lockedTarget = nil
+    end
+end)
+
+--// Обновление IGNORE_LIST при перерождении
+local function updateIgnoreList()
+    IGNORE_LIST = {localPlayer.Character, camera}
+end
+localPlayer.CharacterAdded:Connect(updateIgnoreList)
+updateIgnoreList() -- сразу обновим
+
+--// ---------- Fly Functions (из Infinite Yield) ----------
+local function getRoot(char)
+    if char and char:FindFirstChildOfClass("Humanoid") then
+        return char:FindFirstChildOfClass("Humanoid").RootPart
+    end
+    return nil
+end
+
+function sFLY(vfly)
+    local plr = localPlayer
+    local char = plr.Character or plr.CharacterAdded:Wait()
+    local humanoid = char:FindFirstChildOfClass("Humanoid")
+    if not humanoid then
+        repeat task.wait() until char:FindFirstChildOfClass("Humanoid")
+        humanoid = char:FindFirstChildOfClass("Humanoid")
+    end
+    if flyKeyDown or flyKeyUp then
+        flyKeyDown:Disconnect()
+        flyKeyUp:Disconnect()
+    end
+    local T = getRoot(char)
+    local CONTROL = {F = 0, B = 0, L = 0, R = 0, Q = 0, E = 0}
+    local lCONTROL = {F = 0, B = 0, L = 0, R = 0, Q = 0, E = 0}
+    local SPEED = 0
+    local function FLY()
+        FLYING = true
+        flyInitiated = true
+        local BG = Instance.new("BodyGyro")
+        local BV = Instance.new("BodyVelocity")
+        BG.P = 9e4
+        BG.Parent = T
+        BV.Parent = T
+        BG.MaxTorque = Vector3.new(9e9, 9e9, 9e9)
+        BG.CFrame = T.CFrame
+        BV.Velocity = Vector3.new(0, 0, 0)
+        BV.MaxForce = Vector3.new(9e9, 9e9, 9e9)
+        task.spawn(function()
+            repeat task.wait()
+                local camera = workspace.CurrentCamera
+                if not vfly and humanoid then
+                    humanoid.PlatformStand = true
+                end
+                if CONTROL.L + CONTROL.R ~= 0 or CONTROL.F + CONTROL.B ~= 0 or CONTROL.Q + CONTROL.E ~= 0 then
+                    SPEED = 50
+                elseif not (CONTROL.L + CONTROL.R ~= 0 or CONTROL.F + CONTROL.B ~= 0 or CONTROL.Q + CONTROL.E ~= 0) and SPEED ~= 0 then
+                    SPEED = 0
+                end
+                if (CONTROL.L + CONTROL.R) ~= 0 or (CONTROL.F + CONTROL.B) ~= 0 or (CONTROL.Q + CONTROL.E) ~= 0 then
+                    BV.Velocity = ((camera.CFrame.LookVector * (CONTROL.F + CONTROL.B)) + ((camera.CFrame * CFrame.new(CONTROL.L + CONTROL.R, (CONTROL.F + CONTROL.B + CONTROL.Q + CONTROL.E) * 0.2, 0).p) - camera.CFrame.p)) * SPEED
+                    lCONTROL = {F = CONTROL.F, B = CONTROL.B, L = CONTROL.L, R = CONTROL.R}
+                elseif (CONTROL.L + CONTROL.R) == 0 and (CONTROL.F + CONTROL.B) == 0 and (CONTROL.Q + CONTROL.E) == 0 and SPEED ~= 0 then
+                    BV.Velocity = ((camera.CFrame.LookVector * (lCONTROL.F + lCONTROL.B)) + ((camera.CFrame * CFrame.new(lCONTROL.L + lCONTROL.R, (lCONTROL.F + lCONTROL.B + CONTROL.Q + CONTROL.E) * 0.2, 0).p) - camera.CFrame.p)) * SPEED
+                else
+                    BV.Velocity = Vector3.new(0, 0, 0)
+                end
+                BG.CFrame = camera.CFrame
+            until not FLYING
+            CONTROL = {F = 0, B = 0, L = 0, R = 0, Q = 0, E = 0}
+            lCONTROL = {F = 0, B = 0, L = 0, R = 0, Q = 0, E = 0}
+            SPEED = 0
+            BG:Destroy()
+            BV:Destroy()
+            if humanoid then humanoid.PlatformStand = false end
+            flyInitiated = false
+        end)
+    end
+    flyKeyDown = UserInputService.InputBegan:Connect(function(input, processed)
+        if processed then return end
+        if input.KeyCode == Enum.KeyCode.W then
+            CONTROL.F = flySpeed
+        elseif input.KeyCode == Enum.KeyCode.S then
+            CONTROL.B = -flySpeed
+        elseif input.KeyCode == Enum.KeyCode.A then
+            CONTROL.L = -flySpeed
+        elseif input.KeyCode == Enum.KeyCode.D then
+            CONTROL.R = flySpeed
+        elseif input.KeyCode == Enum.KeyCode.E and QEfly then
+            CONTROL.Q = flySpeed * 2
+        elseif input.KeyCode == Enum.KeyCode.Q and QEfly then
+            CONTROL.E = -flySpeed * 2
+        end
+        pcall(function() camera.CameraType = Enum.CameraType.Track end)
+    end)
+    flyKeyUp = UserInputService.InputEnded:Connect(function(input, processed)
+        if processed then return end
+        if input.KeyCode == Enum.KeyCode.W then
+            CONTROL.F = 0
+        elseif input.KeyCode == Enum.KeyCode.S then
+            CONTROL.B = 0
+        elseif input.KeyCode == Enum.KeyCode.A then
+            CONTROL.L = 0
+        elseif input.KeyCode == Enum.KeyCode.D then
+            CONTROL.R = 0
+        elseif input.KeyCode == Enum.KeyCode.E then
+            CONTROL.Q = 0
+        elseif input.KeyCode == Enum.KeyCode.Q then
+            CONTROL.E = 0
+        end
+    end)
+    FLY()
+end
+
+function NOFLY()
+    FLYING = false
+    flyInitiated = false
+    if flyKeyDown or flyKeyUp then
+        flyKeyDown:Disconnect()
+        flyKeyUp:Disconnect()
+        flyKeyDown = nil
+        flyKeyUp = nil
+    end
+    if localPlayer.Character and localPlayer.Character:FindFirstChildOfClass("Humanoid") then
+        localPlayer.Character:FindFirstChildOfClass("Humanoid").PlatformStand = false
+    end
+    pcall(function() workspace.CurrentCamera.CameraType = Enum.CameraType.Custom end)
+    saveSettings()
+    if btnFly then updateFlyButton() end
+end
+
+local function toggleFly()
+    if FLYING then
+        NOFLY()
+    else
+        sFLY()
+    end
+    saveSettings()
+end
+
+--// Глобальные функции обновления кнопок
+function updateFlyButton()
+    if btnFly then
+        if FLYING then
+            btnFly.BackgroundColor3 = Color3.fromRGB(46, 204, 113)
+            btnFly.Text = "Fly: ON"
+        else
+            btnFly.BackgroundColor3 = Color3.fromRGB(231, 76, 60)
+            btnFly.Text = "Fly: OFF"
+        end
+    end
+end
+
+function updateAimButton()
+    if btnAim then
+        if aimlockEnabled then
+            btnAim.BackgroundColor3 = Color3.fromRGB(46, 204, 113)
+            btnAim.Text = "Aimlock: ON"
+        else
+            btnAim.BackgroundColor3 = Color3.fromRGB(231, 76, 60)
+            btnAim.Text = "Aimlock: OFF"
+        end
+    end
+end
+
+function updateESPButton()
+    if btnESP then
+        if ESPenabled then
+            btnESP.BackgroundColor3 = Color3.fromRGB(46, 204, 113)
+            btnESP.Text = "ESP: ON"
+        else
+            btnESP.BackgroundColor3 = Color3.fromRGB(231, 76, 60)
+            btnESP.Text = "ESP: OFF"
+        end
+    end
+end
+
+function updateLockButton()
+    if btnLock then
+        if lockOnEnabled then
+            btnLock.BackgroundColor3 = Color3.fromRGB(46, 204, 113)
+            btnLock.Text = "Lock: ON"
+        else
+            btnLock.BackgroundColor3 = Color3.fromRGB(231, 76, 60)
+            btnLock.Text = "Lock: OFF"
+        end
+    end
+end
+
+--// Горячая клавиша Fly
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+    if gameProcessed then return end
+    if bindingFlyKey then return end
+    if isKeyMatching(input, flyKey) then
+        toggleFly()
+    end
+end)
+
+--// Перерождение персонажа
+localPlayer.CharacterAdded:Connect(function()
+    updateIgnoreList()
+    if FLYING then
+        task.wait(0.5)
+        if not flyInitiated then
+            sFLY()
+        end
+    end
+    if btnFly then updateFlyButton() end
+end)
+
+--// ---------- ESP Functions (из Infinite Yield) ----------
+local function round(num, numDecimalPlaces)
+    local mult = 10^(numDecimalPlaces or 0)
+    return math.floor(num * mult + 0.5) / mult
+end
+
+local function ESP(player)
+    for _, v in pairs(CoreGui:GetChildren()) do
+        if v.Name == player.Name .. "_ESP" then
+            v:Destroy()
+        end
+    end
+    task.wait()
+    if not player.Character or player == localPlayer then return end
+    local ESPholder = Instance.new("Folder")
+    ESPholder.Name = player.Name .. "_ESP"
+    ESPholder.Parent = CoreGui
+    repeat task.wait() until player.Character and getRoot(player.Character) and player.Character:FindFirstChildOfClass("Humanoid")
+    for _, part in pairs(player.Character:GetChildren()) do
+        if part:IsA("BasePart") then
+            local adornment = Instance.new("BoxHandleAdornment")
+            adornment.Name = player.Name
+            adornment.Parent = ESPholder
+            adornment.Adornee = part
+            adornment.AlwaysOnTop = true
+            adornment.ZIndex = 10
+            adornment.Size = part.Size
+            adornment.Transparency = espTransparency
+            adornment.Color = player.TeamColor
+        end
+    end
+    if player.Character and player.Character:FindFirstChild("Head") then
+        local billboard = Instance.new("BillboardGui")
+        local textLabel = Instance.new("TextLabel")
+        billboard.Adornee = player.Character.Head
+        billboard.Name = player.Name
+        billboard.Parent = ESPholder
+        billboard.Size = UDim2.new(0, 150, 0, 80)
+        billboard.StudsOffset = Vector3.new(0, 1.5, 0)
+        billboard.AlwaysOnTop = true
+        textLabel.Parent = billboard
+        textLabel.BackgroundTransparency = 1
+        textLabel.Size = UDim2.new(1, 0, 1, 0)
+        textLabel.Font = Enum.Font.SourceSansBold
+        textLabel.TextSize = 16
+        textLabel.TextColor3 = Color3.new(1, 1, 1)
+        textLabel.TextStrokeTransparency = 0
+        textLabel.TextYAlignment = Enum.TextYAlignment.Bottom
+        textLabel.Text = "Name: " .. player.Name
+        local function updateESP()
+            if not ESPenabled then
+                ESPholder:Destroy()
+                return
+            end
+            if player.Character and getRoot(player.Character) and player.Character:FindFirstChildOfClass("Humanoid") and localPlayer.Character and getRoot(localPlayer.Character) then
+                local pos = math.floor((getRoot(localPlayer.Character).Position - getRoot(player.Character).Position).magnitude)
+                local health = round(player.Character:FindFirstChildOfClass("Humanoid").Health, 1)
+                textLabel.Text = "Name: " .. player.Name .. " | Health: " .. health .. " | Studs: " .. pos
+            end
+        end
+        local connection = RunService.RenderStepped:Connect(function()
+            if not ESPenabled or not ESPholder.Parent then
+                connection:Disconnect()
+                return
+            end
+            updateESP()
+        end)
+        local charAdded = player.CharacterAdded:Connect(function()
+            if ESPenabled then
+                ESPholder:Destroy()
+                connection:Disconnect()
+                charAdded:Disconnect()
+                ESP(player)
+            end
+        end)
+    end
+end
+
+local function noESP()
+    ESPenabled = false
+    for _, v in pairs(CoreGui:GetChildren()) do
+        if string.sub(v.Name, -4) == "_ESP" then
+            v:Destroy()
+        end
+    end
+    saveSettings()
+    if btnESP then updateESPButton() end
+end
+
+local function enableESP()
+    ESPenabled = true
+    for _, player in pairs(Players:GetPlayers()) do
+        if player ~= localPlayer then
+            ESP(player)
+        end
+    end
+    saveSettings()
+    if btnESP then updateESPButton() end
+end
+
+Players.PlayerAdded:Connect(function(player)
+    if ESPenabled then
+        player.CharacterAdded:Connect(function()
+            if ESPenabled then ESP(player) end
+        end)
+        ESP(player)
+    end
+end)
+
+Players.PlayerRemoving:Connect(function(player)
+    for _, v in pairs(CoreGui:GetChildren()) do
+        if v.Name == player.Name .. "_ESP" then
+            v:Destroy()
+        end
+    end
+end)
+
+local function toggleESP()
+    if ESPenabled then
+        noESP()
+    else
+        enableESP()
+    end
+end
+
+--// ---------- Применение загруженных настроек ----------
+local function applyAllSettings()
+    -- Обновляем FOV
+    fovCircle.Radius = FOV_RADIUS
+
+    -- Применяем ESP
+    if ESPenabled then
+        enableESP()
+    else
+        noESP()
+    end
+
+    -- Применяем Lock-On (просто обновляем кнопку)
+    if btnLock then updateLockButton() end
+
+    -- Применяем Fly
+    if FLYING then
+        if localPlayer.Character and getRoot(localPlayer.Character) then
+            sFLY()
+        else
+            local con
+            con = localPlayer.CharacterAdded:Connect(function()
+                sFLY()
+                con:Disconnect()
+            end)
+        end
+    else
+        NOFLY()
+    end
+
+    -- Обновляем кнопки (уже обновлены в enableESP/NOFLY, но на всякий случай)
+    if btnAim then updateAimButton() end
+    if btnESP then updateESPButton() end
+    if btnLock then updateLockButton() end
+    if btnFly then updateFlyButton() end
+end
+
+--// ---------- GUI Menu ----------
+local function createGUI()
+    local screenGui = Instance.new("ScreenGui")
+    screenGui.Name = "AimlockGUI"
+    screenGui.Parent = localPlayer:WaitForChild("PlayerGui")
+
+    -- Кнопка Aimlock
+    btnAim = Instance.new("TextButton")
+    btnAim.Name = "AimlockButton"
+    btnAim.Size = UDim2.new(0, 140, 0, 40)
+    btnAim.Position = UDim2.new(0, 10, 0, 10)
+    btnAim.TextColor3 = Color3.new(1, 1, 1)
+    btnAim.TextScaled = true
+    btnAim.Parent = screenGui
+
+    btnAim.MouseButton1Click:Connect(function()
+        aimlockEnabled = not aimlockEnabled
+        updateAimButton()
+        if not aimlockEnabled then
+            lockedTarget = nil
+        end
+        saveSettings()
+    end)
+
+    -- Кнопка настройки привязки Aimlock
+    local btnBind = Instance.new("TextButton")
+    btnBind.Name = "BindButton"
+    btnBind.Size = UDim2.new(0, 30, 0, 40)
+    btnBind.Position = UDim2.new(0, 155, 0, 10)
+    btnBind.Text = "⚙"
+    btnBind.TextScaled = true
+    btnBind.BackgroundColor3 = Color3.fromRGB(200, 200, 200)
+    btnBind.TextColor3 = Color3.new(0, 0, 0)
+    btnBind.Parent = screenGui
+
+    local bindWindow = nil
+    local function createBindWindow()
+        if bindWindow then return end
+        local window = Instance.new("Frame")
+        window.Size = UDim2.new(0, 300, 0, 150)
+        window.Position = UDim2.new(0.5, -150, 0.5, -75)
+        window.BackgroundColor3 = Color3.fromRGB(46, 46, 47)
+        window.BackgroundTransparency = 0.1
+        window.BorderSizePixel = 0
+        window.Active = true
+        window.Parent = screenGui
+        local title = Instance.new("TextLabel")
+        title.Size = UDim2.new(1, 0, 0, 30)
+        title.Position = UDim2.new(0, 0, 0, 0)
+        title.Text = "Aimlock Keybind"
+        title.TextColor3 = Color3.new(1, 1, 1)
+        title.BackgroundColor3 = Color3.fromRGB(36, 36, 37)
+        title.Font = Enum.Font.SourceSans
+        title.TextSize = 18
+        title.Parent = window
+        local currentKeyLabel = Instance.new("TextLabel")
+        currentKeyLabel.Size = UDim2.new(1, 0, 0, 30)
+        currentKeyLabel.Position = UDim2.new(0, 0, 0, 40)
+        currentKeyLabel.Text = "Current Key: " .. aimlockKey
+        currentKeyLabel.TextColor3 = Color3.new(1, 1, 1)
+        currentKeyLabel.BackgroundTransparency = 1
+        currentKeyLabel.Font = Enum.Font.SourceSans
+        currentKeyLabel.TextSize = 16
+        currentKeyLabel.Parent = window
+        local bindButton = Instance.new("TextButton")
+        bindButton.Size = UDim2.new(0, 120, 0, 40)
+        bindButton.Position = UDim2.new(0.5, -60, 0, 80)
+        bindButton.Text = "Click to bind"
+        bindButton.TextColor3 = Color3.new(1, 1, 1)
+        bindButton.BackgroundColor3 = Color3.fromRGB(78, 78, 79)
+        bindButton.Font = Enum.Font.SourceSans
+        bindButton.TextSize = 16
+        bindButton.Parent = window
+        local closeButton = Instance.new("TextButton")
+        closeButton.Size = UDim2.new(0, 40, 0, 30)
+        closeButton.Position = UDim2.new(1, -45, 0, 5)
+        closeButton.Text = "X"
+        closeButton.TextColor3 = Color3.new(1, 1, 1)
+        closeButton.BackgroundTransparency = 1
+        closeButton.Font = Enum.Font.SourceSans
+        closeButton.TextSize = 18
+        closeButton.Parent = window
+        local binding = false
+        local function updateKeyLabel()
+            currentKeyLabel.Text = "Current Key: " .. aimlockKey
+        end
+        bindButton.MouseButton1Click:Connect(function()
+            if binding then return end
+            binding = true
+            bindButton.Text = "Press any key..."
+            local con = UserInputService.InputBegan:Connect(function(input, gameProcessed)
+                if gameProcessed then return end
+                if binding then
+                    local keyString
+                    if input.UserInputType == Enum.UserInputType.Keyboard then
+                        keyString = tostring(input.KeyCode):gsub("Enum.KeyCode.", "")
+                    elseif input.UserInputType == Enum.UserInputType.MouseButton1 then
+                        keyString = "MouseButton1"
+                    elseif input.UserInputType == Enum.UserInputType.MouseButton2 then
+                        keyString = "MouseButton2"
+                    elseif input.UserInputType == Enum.UserInputType.MouseButton3 then
+                        keyString = "MouseButton3"
+                    else
+                        return
+                    end
+                    aimlockKey = keyString
+                    updateKeyLabel()
+                    bindButton.Text = "Click to bind"
+                    binding = false
+                    con:Disconnect()
+                    saveSettings()
+                end
+            end)
+            window:SetAttribute("BindConnection", con)
+        end)
+        closeButton.MouseButton1Click:Connect(function()
+            if window:GetAttribute("BindConnection") then
+                window:GetAttribute("BindConnection"):Disconnect()
+            end
+            window:Destroy()
+            bindWindow = nil
+        end)
+        local function onKeyDown(input)
+            if input.KeyCode == Enum.KeyCode.Escape and window and window.Parent then
+                closeButton.MouseButton1Click:Fire()
+            end
+        end
+        local escapeCon = UserInputService.InputBegan:Connect(onKeyDown)
+        window:SetAttribute("EscapeConnection", escapeCon)
+        bindWindow = window
+    end
+
+    local function openBindWindow()
+        if bindWindow then
+            bindWindow:Destroy()
+            bindWindow = nil
+        end
+        createBindWindow()
+    end
+
+    btnBind.MouseButton1Click:Connect(openBindWindow)
+
+    -- Кнопка ESP
+    btnESP = Instance.new("TextButton")
+    btnESP.Name = "ESPButton"
+    btnESP.Size = UDim2.new(0, 140, 0, 40)
+    btnESP.Position = UDim2.new(0, 10, 0, 60)
+    btnESP.TextColor3 = Color3.new(1, 1, 1)
+    btnESP.TextScaled = true
+    btnESP.Parent = screenGui
+
+    btnESP.MouseButton1Click:Connect(function()
+        toggleESP()
+        updateESPButton()
+    end)
+
+    -- Кнопка Lock-On
+    btnLock = Instance.new("TextButton")
+    btnLock.Name = "LockButton"
+    btnLock.Size = UDim2.new(0, 140, 0, 40)
+    btnLock.Position = UDim2.new(0, 10, 0, 110)
+    btnLock.TextColor3 = Color3.new(1, 1, 1)
+    btnLock.TextScaled = true
+    btnLock.Parent = screenGui
+
+    btnLock.MouseButton1Click:Connect(function()
+        lockOnEnabled = not lockOnEnabled
+        if not lockOnEnabled then
+            lockedTarget = nil
+        end
+        updateLockButton()
+        saveSettings()
+    end)
+
+    -- Кнопка Fly
+    btnFly = Instance.new("TextButton")
+    btnFly.Name = "FlyButton"
+    btnFly.Size = UDim2.new(0, 140, 0, 40)
+    btnFly.Position = UDim2.new(0, 10, 0, 160)
+    btnFly.TextColor3 = Color3.new(1, 1, 1)
+    btnFly.TextScaled = true
+    btnFly.Parent = screenGui
+
+    btnFly.MouseButton1Click:Connect(function()
+        toggleFly()
+    end)
+
+    -- Кнопка настроек Fly (шестерёнка)
+    local btnFlySettings = Instance.new("TextButton")
+    btnFlySettings.Name = "FlySettings"
+    btnFlySettings.Size = UDim2.new(0, 30, 0, 40)
+    btnFlySettings.Position = UDim2.new(0, 155, 0, 160)
+    btnFlySettings.Text = "⚙"
+    btnFlySettings.TextScaled = true
+    btnFlySettings.BackgroundColor3 = Color3.fromRGB(200, 200, 200)
+    btnFlySettings.TextColor3 = Color3.new(0, 0, 0)
+    btnFlySettings.Parent = screenGui
+
+    local flySettingsWindow = nil
+    local function createFlySettingsWindow()
+        if flySettingsWindow then return end
+        local window = Instance.new("Frame")
+        window.Size = UDim2.new(0, 300, 0, 200)
+        window.Position = UDim2.new(0.5, -150, 0.5, -100)
+        window.BackgroundColor3 = Color3.fromRGB(46, 46, 47)
+        window.BackgroundTransparency = 0.1
+        window.BorderSizePixel = 0
+        window.Active = true
+        window.Parent = screenGui
+        local title = Instance.new("TextLabel")
+        title.Size = UDim2.new(1, 0, 0, 30)
+        title.Position = UDim2.new(0, 0, 0, 0)
+        title.Text = "Fly Settings"
+        title.TextColor3 = Color3.new(1, 1, 1)
+        title.BackgroundColor3 = Color3.fromRGB(36, 36, 37)
+        title.Font = Enum.Font.SourceSans
+        title.TextSize = 18
+        title.Parent = window
+
+        -- Скорость
+        local speedLabel = Instance.new("TextLabel")
+        speedLabel.Size = UDim2.new(0, 80, 0, 30)
+        speedLabel.Position = UDim2.new(0, 10, 0, 40)
+        speedLabel.Text = "Speed:"
+        speedLabel.TextColor3 = Color3.new(1, 1, 1)
+        speedLabel.BackgroundTransparency = 1
+        speedLabel.Font = Enum.Font.SourceSans
+        speedLabel.TextSize = 16
+        speedLabel.Parent = window
+
+        local speedBox = Instance.new("TextBox")
+        speedBox.Size = UDim2.new(0, 80, 0, 30)
+        speedBox.Position = UDim2.new(0, 100, 0, 40)
+        speedBox.Text = tostring(flySpeed)
+        speedBox.TextColor3 = Color3.new(1, 1, 1)
+        speedBox.BackgroundColor3 = Color3.fromRGB(78, 78, 79)
+        speedBox.Font = Enum.Font.SourceSans
+        speedBox.TextSize = 16
+        speedBox.Parent = window
+        speedBox.FocusLost:Connect(function()
+            local newSpeed = tonumber(speedBox.Text)
+            if newSpeed and newSpeed > 0 then
+                flySpeed = newSpeed
+                saveSettings()
+            else
+                speedBox.Text = tostring(flySpeed)
+            end
+        end)
+
+        -- QE Mode toggle
+        local qeLabel = Instance.new("TextLabel")
+        qeLabel.Size = UDim2.new(0, 80, 0, 30)
+        qeLabel.Position = UDim2.new(0, 10, 0, 80)
+        qeLabel.Text = "QE Mode:"
+        qeLabel.TextColor3 = Color3.new(1, 1, 1)
+        qeLabel.BackgroundTransparency = 1
+        qeLabel.Font = Enum.Font.SourceSans
+        qeLabel.TextSize = 16
+        qeLabel.Parent = window
+
+        local qeToggle = Instance.new("TextButton")
+        qeToggle.Size = UDim2.new(0, 60, 0, 30)
+        qeToggle.Position = UDim2.new(0, 100, 0, 80)
+        qeToggle.Text = QEfly and "ON" or "OFF"
+        qeToggle.TextColor3 = Color3.new(1, 1, 1)
+        qeToggle.BackgroundColor3 = QEfly and Color3.fromRGB(46, 204, 113) or Color3.fromRGB(231, 76, 60)
+        qeToggle.Font = Enum.Font.SourceSans
+        qeToggle.TextSize = 16
+        qeToggle.Parent = window
+        qeToggle.MouseButton1Click:Connect(function()
+            QEfly = not QEfly
+            qeToggle.Text = QEfly and "ON" or "OFF"
+            qeToggle.BackgroundColor3 = QEfly and Color3.fromRGB(46, 204, 113) or Color3.fromRGB(231, 76, 60)
+            saveSettings()
+        end)
+
+        -- Горячая клавиша
+        local keyLabel = Instance.new("TextLabel")
+        keyLabel.Size = UDim2.new(0, 80, 0, 30)
+        keyLabel.Position = UDim2.new(0, 10, 0, 120)
+        keyLabel.Text = "Toggle Key:"
+        keyLabel.TextColor3 = Color3.new(1, 1, 1)
+        keyLabel.BackgroundTransparency = 1
+        keyLabel.Font = Enum.Font.SourceSans
+        keyLabel.TextSize = 16
+        keyLabel.Parent = window
+
+        local currentFlyKeyLabel = Instance.new("TextLabel")
+        currentFlyKeyLabel.Size = UDim2.new(0, 60, 0, 30)
+        currentFlyKeyLabel.Position = UDim2.new(0, 100, 0, 120)
+        currentFlyKeyLabel.Text = flyKey
+        currentFlyKeyLabel.TextColor3 = Color3.new(1, 1, 1)
+        currentFlyKeyLabel.BackgroundTransparency = 1
+        currentFlyKeyLabel.Font = Enum.Font.SourceSans
+        currentFlyKeyLabel.TextSize = 16
+        currentFlyKeyLabel.Parent = window
+
+        local bindFlyKeyButton = Instance.new("TextButton")
+        bindFlyKeyButton.Size = UDim2.new(0, 80, 0, 30)
+        bindFlyKeyButton.Position = UDim2.new(0, 170, 0, 120)
+        bindFlyKeyButton.Text = "Change"
+        bindFlyKeyButton.TextColor3 = Color3.new(1, 1, 1)
+        bindFlyKeyButton.BackgroundColor3 = Color3.fromRGB(78, 78, 79)
+        bindFlyKeyButton.Font = Enum.Font.SourceSans
+        bindFlyKeyButton.TextSize = 14
+        bindFlyKeyButton.Parent = window
+
+        bindFlyKeyButton.MouseButton1Click:Connect(function()
+            if bindingFlyKey then return end
+            bindingFlyKey = true
+            bindFlyKeyButton.Text = "Press key..."
+            local con = UserInputService.InputBegan:Connect(function(input, gameProcessed)
+                if gameProcessed then return end
+                if bindingFlyKey then
+                    local keyString
+                    if input.UserInputType == Enum.UserInputType.Keyboard then
+                        keyString = tostring(input.KeyCode):gsub("Enum.KeyCode.", "")
+                    elseif input.UserInputType == Enum.UserInputType.MouseButton1 then
+                        keyString = "MouseButton1"
+                    elseif input.UserInputType == Enum.UserInputType.MouseButton2 then
+                        keyString = "MouseButton2"
+                    elseif input.UserInputType == Enum.UserInputType.MouseButton3 then
+                        keyString = "MouseButton3"
+                    else
+                        return
+                    end
+                    flyKey = keyString
+                    currentFlyKeyLabel.Text = flyKey
+                    bindFlyKeyButton.Text = "Change"
+                    bindingFlyKey = false
+                    con:Disconnect()
+                    saveSettings()
+                end
+            end)
+            window:SetAttribute("FlyBindConnection", con)
+        end)
+
+        local closeButton = Instance.new("TextButton")
+        closeButton.Size = UDim2.new(0, 40, 0, 30)
+        closeButton.Position = UDim2.new(1, -45, 0, 5)
+        closeButton.Text = "X"
+        closeButton.TextColor3 = Color3.new(1, 1, 1)
+        closeButton.BackgroundTransparency = 1
+        closeButton.Font = Enum.Font.SourceSans
+        closeButton.TextSize = 18
+        closeButton.Parent = window
+
+        closeButton.MouseButton1Click:Connect(function()
+            if window:GetAttribute("FlyBindConnection") then
+                window:GetAttribute("FlyBindConnection"):Disconnect()
+            end
+            window:Destroy()
+            flySettingsWindow = nil
+        end)
+
+        local function onKeyDown(input)
+            if input.KeyCode == Enum.KeyCode.Escape and window and window.Parent then
+                closeButton.MouseButton1Click:Fire()
+            end
+        end
+        UserInputService.InputBegan:Connect(onKeyDown)
+
+        flySettingsWindow = window
+    end
+
+    local function openFlySettings()
+        if flySettingsWindow then
+            flySettingsWindow:Destroy()
+            flySettingsWindow = nil
+        end
+        createFlySettingsWindow()
+    end
+
+    btnFlySettings.MouseButton1Click:Connect(openFlySettings)
+
+    -- Инициализация состояния кнопок
+    updateAimButton()
+    updateESPButton()
+    updateLockButton()
+    updateFlyButton()
+end
+
+--// Создаём GUI
+createGUI()
+
+--// Применяем загруженные настройки
+applyAllSettings()
+
+--// Main Loop (Lock-On)
+RunService.RenderStepped:Connect(function()
+    if aimlockHeld and aimlockEnabled then
+        local target = nil
+        if lockOnEnabled then
+            if lockedTarget and isTargetValid(lockedTarget) then
+                target = lockedTarget
+            else
+                lockedTarget = getClosestPlayer()
+                if lockedTarget and isTargetValid(lockedTarget) then
+                    target = lockedTarget
+                else
+                    target = nil
+                end
+            end
+        else
+            target = getClosestPlayer()
+        end
+        if target and target.Character then
+            local head = target.Character:FindFirstChild("Head")
+            if head then
+                camera.CFrame = CFrame.new(camera.CFrame.Position, head.Position)
+            end
+        end
+    else
+        if not aimlockHeld or not aimlockEnabled then
+            lockedTarget = nil
+        end
+    end
+end)
